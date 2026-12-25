@@ -25,7 +25,19 @@ async def _connect_authorized_client(label, client) -> None:
     )
 
 
+async def _warm_entity_caches() -> None:
+    """Fetch all dialogs once per client: StringSession has no persistent cache."""
+    print("Warming entity caches...", file=sys.stderr)
+    results = await asyncio.gather(
+        *(cl.get_dialogs() for cl in clients.values()), return_exceptions=True
+    )
+    for label, result in zip(clients, results):
+        if isinstance(result, Exception):
+            print(f"Cache warming failed for '{label}': {result}", file=sys.stderr)
+
+
 async def _main() -> None:
+    warm_task = None
     try:
         labels = ", ".join(clients.keys())
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
@@ -33,10 +45,10 @@ async def _main() -> None:
             *(_connect_authorized_client(label, cl) for label, cl in clients.items())
         )
 
-        # Warm entity caches — StringSession has no persistent cache,
-        # so fetch all dialogs once per client to populate them
-        print("Warming entity caches...", file=sys.stderr)
-        await asyncio.gather(*(cl.get_dialogs() for cl in clients.values()))
+        # Warm in the background: Telegram often flood-waits the full dialog fetch
+        # for ~27s, which would exceed the MCP client's 30s startup limit.
+        # resolve_entity() warms the cache itself if a tool runs before this ends.
+        warm_task = asyncio.create_task(_warm_entity_caches())
 
         print(f"Telegram client(s) started ({labels}). Running MCP server...", file=sys.stderr)
         # Use the asynchronous entrypoint instead of mcp.run()
@@ -50,6 +62,9 @@ async def _main() -> None:
             )
         sys.exit(1)
     finally:
+        if warm_task is not None:
+            warm_task.cancel()
+            await asyncio.gather(warm_task, return_exceptions=True)
         try:
             await asyncio.gather(
                 *(cl.disconnect() for cl in clients.values()), return_exceptions=True
